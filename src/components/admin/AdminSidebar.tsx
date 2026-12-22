@@ -7,6 +7,8 @@ import {
   Package,
   Layers,
   ClipboardList,
+  BarChart3,
+  LineChart,
 } from 'lucide-react';
 
 const links = [
@@ -14,6 +16,8 @@ const links = [
   { href: '/admin/products', label: 'Products', icon: Package },
   { href: '/admin/inventory', label: 'Inventory & Stock', icon: Layers },
   { href: '/admin/orders', label: 'Orders', icon: ClipboardList },
+  { href: '/admin/reports', label: 'Reports', icon: BarChart3 },
+  { href: '/admin/analytics', label: 'Analytics', icon: LineChart },
 ];
 
 export default function AdminSidebar() {

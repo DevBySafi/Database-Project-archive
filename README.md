@@ -67,8 +67,8 @@ Many small and medium-sized businesses manage products, inventory, and sales man
 
 1. Log in to your [Supabase Dashboard](https://supabase.com/dashboard) and select project `yxccubrxuzsbmcuemlvw`.
 2. Open the **SQL Editor** tab in the sidebar.
-3. Open the file `supabase-schema.sql` from this repository.
-4. Copy and paste the entire script into the Supabase SQL Editor and click **Run**.
+3. Run the files in `database/` in order, from `01_schema.sql` through `06_seed.sql`. See `DB_README.md`.
+4. On the existing live project, run `scripts/upgrade-existing-db.sql` once instead of recreating the tables.
 5. To connect via PostgreSQL URI, navigate to **Project Settings** → **Database** → **Connection String** → **URI** and set it in your environment:
    ```env
    DATABASE_URL=postgresql://postgres.yxccubrxuzsbmcuemlvw:[YOUR-PASSWORD]@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true

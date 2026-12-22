@@ -132,6 +132,35 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Cart must contain at least one item' }, { status: 400 });
     }
 
+    try {
+      const rpcResult = await executeQuery<{ result: { order_id: number; total_amount: number; order_status: string } }>(
+        `SELECT public.place_order($1, $2, $3, $4::jsonb, $5::uuid) AS result;`,
+        [
+          customer_name.trim(),
+          customer_email.trim(),
+          shipping_address.trim(),
+          JSON.stringify(items),
+          resolvedAuthUserId,
+        ]
+      );
+      const placed = rpcResult.rows[0]?.result;
+      if (placed?.order_id) {
+        return NextResponse.json({
+          success: true,
+          message: `Order #${placed.order_id} placed successfully! Stock deducted & audit logged.`,
+          data: { order: placed },
+        }, { status: 201 });
+      }
+    } catch (rpcError: unknown) {
+      const rpcMessage = rpcError instanceof Error ? rpcError.message : String(rpcError);
+      const missingFunction =
+        rpcMessage.includes('place_order') &&
+        (rpcMessage.includes('does not exist') || rpcMessage.includes('Could not find'));
+      if (!missingFunction) {
+        return NextResponse.json({ success: false, error: rpcMessage }, { status: 400 });
+      }
+    }
+
     // ACID Transaction executing order creation, stock verification & inventory deduction
     const createdOrder = await executeTransaction(async (db) => {
       let calculatedTotal = 0;

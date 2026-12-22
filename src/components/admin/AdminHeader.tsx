@@ -9,6 +9,8 @@ const titles: Record<string, string> = {
   '/admin/products': 'Products',
   '/admin/inventory': 'Inventory & Stock',
   '/admin/orders': 'Orders',
+  '/admin/reports': 'Reports',
+  '/admin/analytics': 'Analytics',
 };
 
 export default function AdminHeader() {

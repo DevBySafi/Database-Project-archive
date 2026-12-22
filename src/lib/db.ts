@@ -11,6 +11,8 @@ declare global {
   // eslint-disable-next-line no-var
   var __stockflow_pg_pool__: Pool | undefined;
   // eslint-disable-next-line no-var
+  var __stockflow_live_lab_ready__: boolean | undefined;
+  // eslint-disable-next-line no-var
   var __stockflow_query_logs__: Array<{
     id: string;
     sql: string;
@@ -44,6 +46,19 @@ function getDbDirectory(): string {
     return path.join(os.tmpdir(), 'stockflow_production_pglite');
   }
   return path.join(process.cwd(), '.db', 'stockflow_pglite');
+}
+
+async function ensureLiveLabObjects(pool: Pool) {
+  if (global.__stockflow_live_lab_ready__) return;
+  const viewCheck = await pool.query(`SELECT to_regclass('analytics.product_listing') AS name;`);
+  if (!viewCheck.rows[0]?.name) {
+    const upgradeSql = fs.readFileSync(
+      path.join(process.cwd(), 'scripts', 'upgrade-existing-db.sql'),
+      'utf8'
+    );
+    await pool.query(upgradeSql);
+  }
+  global.__stockflow_live_lab_ready__ = true;
 }
 
 async function getPgPool(): Promise<Pool> {
@@ -121,6 +136,7 @@ export async function executeQuery<T = Record<string, unknown>>(
     // Run via Supabase PostgreSQL Pool
     try {
       const pool = await getPgPool();
+      await ensureLiveLabObjects(pool);
       const result: QueryResult = params && params.length > 0
         ? await pool.query(sql, params)
         : await pool.query(sql);
@@ -174,6 +190,7 @@ export async function executeTransaction<T>(
 
   if (supabaseUrl) {
     const pool = await getPgPool();
+    await ensureLiveLabObjects(pool);
     const client = await pool.connect();
     try {
       await client.query('BEGIN;');
@@ -201,113 +218,95 @@ export async function executeTransaction<T>(
   }
 }
 
-export async function initializeDatabase(db?: PGlite) {
-  const target = db || (await getDb());
+function readDatabaseSql(fileName: string): string {
+  return fs.readFileSync(path.join(process.cwd(), 'database', fileName), 'utf8');
+}
 
-  // Step 2 Schema from Lab Proposal
-  await target.exec(`
-    -- 1. Users table
-    CREATE TABLE IF NOT EXISTS users (
-      user_id SERIAL PRIMARY KEY,
-      name VARCHAR(100) NOT NULL,
-      email VARCHAR(100) UNIQUE NOT NULL,
-      password VARCHAR(255) NOT NULL,
-      role VARCHAR(30) NOT NULL CHECK (role IN ('Admin', 'Store Owner', 'Inventory Manager', 'Customer')),
-      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-    );
+function sqlForEmbeddedDatabase(sql: string, hasAuthSchema: boolean): string {
+  if (hasAuthSchema) return sql;
+  return sql
+    .replace(/CREATE EXTENSION IF NOT EXISTS pgcrypto;\s*/, '')
+    .replace(/CREATE TABLE public\.profiles \([\s\S]*?\);\s*/, '')
+    .replace(/ALTER TABLE public\.profiles[\s\S]*?;\s*/, '');
+}
 
-    -- 2. Categories table
-    CREATE TABLE IF NOT EXISTS categories (
-      category_id SERIAL PRIMARY KEY,
-      category_name VARCHAR(100) UNIQUE NOT NULL,
-      description TEXT,
-      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-    );
-
-    -- 3. Products table
-    CREATE TABLE IF NOT EXISTS products (
-      product_id SERIAL PRIMARY KEY,
-      name VARCHAR(150) NOT NULL,
-      description TEXT,
-      price NUMERIC(10, 2) NOT NULL CHECK (price >= 0),
-      stock_quantity INTEGER NOT NULL DEFAULT 0 CHECK (stock_quantity >= 0),
-      category_id INTEGER NOT NULL REFERENCES categories(category_id) ON DELETE RESTRICT,
-      sku VARCHAR(50) UNIQUE NOT NULL,
-      low_stock_threshold INTEGER NOT NULL DEFAULT 5 CHECK (low_stock_threshold >= 0),
-      image_url TEXT,
-      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-    );
-
-    -- 4. Orders table
-    CREATE TABLE IF NOT EXISTS orders (
-      order_id SERIAL PRIMARY KEY,
-      user_id INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
-      auth_user_id UUID,
-      total_amount NUMERIC(10, 2) NOT NULL CHECK (total_amount >= 0),
-      order_status VARCHAR(30) NOT NULL DEFAULT 'Pending' CHECK (order_status IN ('Pending', 'Processing', 'Shipped', 'Delivered', 'Cancelled')),
-      order_date TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-      customer_name VARCHAR(100) NOT NULL,
-      customer_email VARCHAR(100) NOT NULL,
-      shipping_address TEXT NOT NULL,
-      status_note TEXT,
-      courier_name VARCHAR(120),
-      tracking_id VARCHAR(120),
-      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-    );
-
-    -- 5. Order_Items table
-    CREATE TABLE IF NOT EXISTS order_items (
-      item_id SERIAL PRIMARY KEY,
-      order_id INTEGER NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE,
-      product_id INTEGER NOT NULL REFERENCES products(product_id) ON DELETE RESTRICT,
-      quantity INTEGER NOT NULL CHECK (quantity > 0),
-      unit_price NUMERIC(10, 2) NOT NULL CHECK (unit_price >= 0)
-    );
-
-    -- 6. Inventory_Transactions table
-    CREATE TABLE IF NOT EXISTS inventory_transactions (
-      transaction_id SERIAL PRIMARY KEY,
-      product_id INTEGER NOT NULL REFERENCES products(product_id) ON DELETE CASCADE,
-      transaction_type VARCHAR(20) NOT NULL CHECK (transaction_type IN ('IN', 'OUT', 'SALE', 'RETURN', 'ADJUSTMENT', 'DAMAGE')),
-      quantity INTEGER NOT NULL,
-      notes TEXT,
-      transaction_date TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-    );
-
-    -- Indexes for performance
-    CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
-    CREATE INDEX IF NOT EXISTS idx_products_stock ON products(stock_quantity);
-    CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
-    CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
-    CREATE INDEX IF NOT EXISTS idx_inventory_product ON inventory_transactions(product_id);
+async function embeddedHasAuthSchema(db: PGlite): Promise<boolean> {
+  const result = await db.query<{ exists: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1
+      FROM information_schema.tables
+      WHERE table_schema = 'auth' AND table_name = 'users'
+    ) AS exists;
   `);
+  return Boolean(result.rows[0]?.exists);
+}
 
-  await target.exec(`
+async function applyFreshLabSchema(db: PGlite) {
+  const hasAuthSchema = await embeddedHasAuthSchema(db);
+  for (const fileName of ['01_schema.sql', '02_tables.sql', '03_rules.sql', '04_queries_views.sql', '05_logic.sql']) {
+    await db.exec(sqlForEmbeddedDatabase(readDatabaseSql(fileName), hasAuthSchema));
+  }
+}
+
+async function ensureLabObjects(db: PGlite) {
+  const usersTable = await db.query<{ name: string | null }>(
+    `SELECT to_regclass('public.users') AS name;`
+  );
+  if (!usersTable.rows[0]?.name) {
+    await applyFreshLabSchema(db);
+    return;
+  }
+
+  await db.exec(`
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS auth_user_id UUID;
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS status_note TEXT;
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS courier_name VARCHAR(120);
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_id VARCHAR(120);
+    ALTER TABLE categories ADD COLUMN IF NOT EXISTS parent_category_id INTEGER;
   `);
 
-  // Check if we need to seed initial data
+  const viewCheck = await db.query<{ name: string | null }>(
+    `SELECT to_regclass('analytics.product_listing') AS name;`
+  );
+  if (!viewCheck.rows[0]?.name) {
+    const upgradeSql = fs.readFileSync(
+      path.join(process.cwd(), 'scripts', 'upgrade-existing-db.sql'),
+      'utf8'
+    );
+    await db.exec(upgradeSql.replace(/^GRANT[\s\S]*?;$/gm, ''));
+  }
+}
+
+export async function initializeDatabase(db?: PGlite) {
+  const target = db || (await getDb());
+  await ensureLabObjects(target);
+
   const categoryCheck = await target.query('SELECT COUNT(*) as count FROM categories;');
   const catCount = parseInt((categoryCheck.rows[0] as { count: string }).count, 10);
 
   if (catCount === 0) {
-    await seedInitialData(target);
+    await target.exec(readDatabaseSql('06_seed.sql'));
   }
 }
 
 export async function resetDatabase(): Promise<void> {
   const supabaseUrl = getSupabaseUrl();
   const dropSql = `
+    DROP SCHEMA IF EXISTS analytics CASCADE;
+    DROP SCHEMA IF EXISTS audit CASCADE;
     DROP TABLE IF EXISTS inventory_transactions CASCADE;
     DROP TABLE IF EXISTS order_items CASCADE;
     DROP TABLE IF EXISTS orders CASCADE;
     DROP TABLE IF EXISTS products CASCADE;
     DROP TABLE IF EXISTS categories CASCADE;
     DROP TABLE IF EXISTS users CASCADE;
+    DROP FUNCTION IF EXISTS public.place_order(TEXT, TEXT, TEXT, JSONB, UUID);
+    DROP FUNCTION IF EXISTS public.low_stock_items();
+    DROP FUNCTION IF EXISTS public.stock_status_label(INTEGER, INTEGER);
+    DROP TYPE IF EXISTS public.user_role;
+    DROP TYPE IF EXISTS public.order_status;
+    DROP TYPE IF EXISTS public.inventory_txn_type;
+    DROP TYPE IF EXISTS public.profile_role;
   `;
 
   if (supabaseUrl) {

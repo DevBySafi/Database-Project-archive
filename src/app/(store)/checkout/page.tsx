@@ -44,6 +44,36 @@ export default function CheckoutPage() {
     setLoading(true);
     setError(null);
     try {
+      const items = cart.map((item) => ({
+        product_id: item.product.product_id,
+        quantity: item.quantity,
+      }));
+      const supabase = createClient();
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      const { data: rpcData, error: rpcError } = await supabase.rpc('place_order', {
+        p_customer_name: customerName,
+        p_customer_email: customerEmail,
+        p_shipping_address: shippingAddress,
+        p_items: items,
+        p_auth_user_id: user?.id ?? null,
+      });
+
+      if (!rpcError && rpcData) {
+        clearCart();
+        router.push('/orders');
+        return;
+      }
+
+      const missingFunction =
+        rpcError?.code === 'PGRST202' ||
+        rpcError?.message?.includes('Could not find the function');
+      if (rpcError && !missingFunction) {
+        setError(rpcError.message || 'Could not place order.');
+        return;
+      }
+
       const res = await fetch('/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -51,10 +81,7 @@ export default function CheckoutPage() {
           customer_name: customerName,
           customer_email: customerEmail,
           shipping_address: shippingAddress,
-          items: cart.map((item) => ({
-            product_id: item.product.product_id,
-            quantity: item.quantity,
-          })),
+          items,
         }),
       });
       const data = await res.json();
